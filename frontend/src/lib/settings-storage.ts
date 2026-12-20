@@ -57,13 +57,35 @@ export function setPromptOptimizeEnabled(enabled: boolean): boolean {
   return true;
 }
 
+/**
+ * 从 localStorage 安全读取并解析 JSON 配置对象，数据损坏或非对象时回退为空对象。
+ * @param key localStorage 键名。
+ * @returns 解析后的部分配置对象。
+ */
 export function loadJsonFromStorage<T>(key: string): Partial<T> {
   if (typeof window === 'undefined') return {};
-  const raw = localStorage.getItem(key);
-  return raw ? JSON.parse(raw) : {};
+  try {
+    const raw = localStorage.getItem(key);
+    if (!raw) return {};
+    const parsed: unknown = JSON.parse(raw);
+    return parsed && typeof parsed === 'object' && !Array.isArray(parsed)
+      ? (parsed as Partial<T>)
+      : {};
+  } catch {
+    return {};
+  }
 }
 
+/**
+ * 将配置对象安全写入 localStorage，捕获配额溢出或隐私模式异常避免界面崩溃。
+ * @param key localStorage 键名。
+ * @param value 待序列化的配置对象。
+ */
 export function saveJsonToStorage<T>(key: string, value: T): void {
   if (typeof window === 'undefined') return;
-  localStorage.setItem(key, JSON.stringify(value));
+  try {
+    localStorage.setItem(key, JSON.stringify(value));
+  } catch {
+    // 忽略浏览器存储配额或无痕模式写入异常，保证主流程可用。
+  }
 }

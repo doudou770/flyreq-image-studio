@@ -129,10 +129,10 @@ function loadImage(src: string): Promise<HTMLImageElement> {
 
 /** 从 Blob 直接生成缩略图 dataUrl，避免全尺寸 base64 转换 */
 async function makePreviewFromBlob(blob: Blob): Promise<{ dataUrl: string; width: number; height: number }> {
+  let blobUrl: string | null = null;
   try {
-    const blobUrl = URL.createObjectURL(blob);
+    blobUrl = URL.createObjectURL(blob);
     const img = await loadImage(blobUrl);
-    URL.revokeObjectURL(blobUrl);
     const w = img.naturalWidth || img.width;
     const h = img.naturalHeight || img.height;
     if (w <= PREVIEW_MAX_SIDE && h <= PREVIEW_MAX_SIDE) {
@@ -154,6 +154,8 @@ async function makePreviewFromBlob(blob: Blob): Promise<{ dataUrl: string; width
   } catch {
     const fallback = await blobToDataUrl(blob);
     return { dataUrl: fallback, width: 0, height: 0 };
+  } finally {
+    if (blobUrl) URL.revokeObjectURL(blobUrl);
   }
 }
 
@@ -197,7 +199,13 @@ async function resultImageToBlob(ref: string): Promise<Blob> {
 export function useAgentChat() {
   const { locale, t } = useI18n();
   const [ready, setReady] = useState(false);
-  const [hasApiKey] = useState(() => hasConfiguredTextModel());
+  const [hasApiKey, setHasApiKey] = useState(() => hasConfiguredTextModel());
+  // 监听模型注册表更新事件，确保用户在设置页配置文本模型后无需刷新页面即可使用 Agent。
+  useEffect(() => {
+    const syncApiKey = () => setHasApiKey(hasConfiguredTextModel());
+    window.addEventListener('flyreq-model-registry-updated', syncApiKey);
+    return () => window.removeEventListener('flyreq-model-registry-updated', syncApiKey);
+  }, []);
   const [phase, setPhase] = useState<AgentPhase>('idle');
   const [messages, setMessages] = useState<AgentMessage[]>([]);
   const [images, setImages] = useState<AgentImageRecord[]>([]);
@@ -239,8 +247,8 @@ export function useAgentChat() {
     if (!configured?.apiKey || !configured.baseUrl || !configured.modelId) {
       throw new Error('请先在设置中完成 Agent 默认文本模型配置');
     }
-    if (configured.protocol !== 'openai') {
-      throw new Error('当前 Agent 仅支持 OpenAI Response 文本模型');
+    if (configured.protocol !== 'openai' && configured.protocol !== 'google') {
+      throw new Error('当前 Agent 仅支持 OpenAI 或 Google 文本模型');
     }
     return configured;
   }, []);
@@ -424,7 +432,14 @@ export function useAgentChat() {
   }, [getAgentTextModelConfig, images, locale]);
 
   const runChat = useCallback((history: AgentMessage[], catalog: AgentImageRecord[]) => {
-    const configured = getAgentTextModelConfig();
+    let configured;
+    try {
+      configured = getAgentTextModelConfig();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Agent 文本模型配置无效');
+      setPhase('idle');
+      return;
+    }
     const modelCatalog = buildModelCatalog();
     setPhase('streaming');
     flushAndCancelRaf();
@@ -766,6 +781,8 @@ export function useAgentChat() {
         },
       });
     } catch (err) {
+      // 组件卸载（如切换 Tab）或用户主动中止轮询时，保留 IndexedDB 中的待恢复任务。
+      if (!mountedRef.current || pollAbortRef.current) return;
       observeAgentStorageTask(clearPendingGeneration());
       setError(err instanceof Error ? err.message : '生图失败');
       setProposal({
@@ -869,6 +886,7 @@ export function useAgentChat() {
         apiKey: provider.apiKey,
         baseUrl: provider.baseUrl,
         protocol: provider.protocol,
+        imageApiFlavor: provider.imageApiFlavor,
         mode,
         prompt,
         outputSize: params.outputSize,
@@ -931,6 +949,8 @@ export function useAgentChat() {
         },
       });
     } catch (err) {
+      // 组件卸载（如切换 Tab）或用户主动中止轮询时，保留 IndexedDB 中的待恢复任务。
+      if (!mountedRef.current || pollAbortRef.current) return;
       observeAgentStorageTask(clearPendingGeneration());
       setError(err instanceof Error ? err.message : '生图失败');
       setProposal({

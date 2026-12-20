@@ -670,6 +670,7 @@ export function AssetsWorkspace({ wideMode = false, active = true }: AssetsWorks
       const imageDataUrl = await prepareAssetMetadataImage(editingAsset, blob);
       const suggestion = await generateAssetMetadata({
         apiKey: textModel.apiKey,
+        protocol: textModel.protocol,
         baseUrl: textModel.baseUrl,
         model: textModel.modelId,
         imageDataUrl,

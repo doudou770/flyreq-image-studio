@@ -184,7 +184,13 @@ function ModelCatalogControls({ state, catalogId, modelId, modelIdLabel, modelId
             items={catalogOptions}
             value={selectedOption}
             onValueChange={(option) => {
-              if (option) onModelIdChange(option.id);
+              onModelIdChange(option ? option.id : '');
+            }}
+            onInputValueChange={(nextValue, details) => {
+              // 允许手动输入不在列表中的自定义模型 ID，也允许清空输入恢复预设，同时不覆盖下拉项真实 modelId。
+              if (details.reason === 'input-change' || details.reason === 'input-clear') {
+                onModelIdChange(nextValue);
+              }
             }}
             itemToStringLabel={(option) => option ? optionLabel(option) : ''}
             itemToStringValue={(option) => option?.id || ''}
