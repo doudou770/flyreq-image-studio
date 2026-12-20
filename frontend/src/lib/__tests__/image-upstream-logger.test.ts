@@ -43,12 +43,11 @@ describe('图片上游日志', () => {
     const openAiImage = 'b3BlbmFpLWltYWdl';
     const geminiImage = 'Z2VtaW5pLWltYWdl';
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const response = {
-      ok: true,
+    const response = new Response(null, {
       status: 200,
       statusText: 'OK',
-      headers: new Headers({ 'content-type': 'application/json' }),
-    };
+      headers: { 'content-type': 'application/json' },
+    });
 
     logger.logImageUpstreamResponse('generate', 'https://upstream.example/openai', response, JSON.stringify({ data: [{ b64_json: openAiImage }] }));
     logger.logImageUpstreamResponse('generate', 'https://upstream.example/google', response, JSON.stringify({ candidates: [{ content: { parts: [{ inlineData: { data: geminiImage, mimeType: 'image/png' } }] } }] }));
@@ -62,12 +61,11 @@ describe('图片上游日志', () => {
 
   it('b64_json 占位符不会随原始图片长度增长', () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const response = {
-      ok: true,
+    const response = new Response(null, {
       status: 200,
       statusText: 'OK',
-      headers: new Headers({ 'content-type': 'application/json' }),
-    };
+      headers: { 'content-type': 'application/json' },
+    });
     const largeImage = 'A'.repeat(1024 * 1024);
 
     logger.logImageUpstreamResponse(
@@ -85,12 +83,11 @@ describe('图片上游日志', () => {
 
   it('SSE 文本响应中的 b64_json 也使用占位符', () => {
     const info = vi.spyOn(console, 'info').mockImplementation(() => undefined);
-    const response = {
-      ok: true,
+    const response = new Response(null, {
       status: 200,
       statusText: 'OK',
-      headers: new Headers({ 'content-type': 'text/event-stream' }),
-    };
+      headers: { 'content-type': 'text/event-stream' },
+    });
     const largeImage = 'A'.repeat(1024 * 1024);
 
     logger.logImageUpstreamResponse(

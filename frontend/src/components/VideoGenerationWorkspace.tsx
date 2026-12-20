@@ -705,7 +705,12 @@ export function VideoGenerationWorkspace({ wideMode = false, onConfigureApiKey, 
       const nextChannelId = complete.some(model => model.id === modelId) ? modelId : getDefaultVideoModel(registry)?.id || complete[0]?.id || '';
       const nextChannel = complete.find(model => model.id === nextChannelId);
       setModelId(nextChannelId);
-      setRemoteModelId(nextChannel ? getResolvedVideoModelId(nextChannel) : '');
+      setRemoteModelId(currentRemoteModelId => {
+        if (!nextChannel) return '';
+        // 当前渠道未切换且用户已选定远端模型时保留原选择，避免修改无关设置后被静默重置。
+        if (nextChannelId === modelId && currentRemoteModelId.trim()) return currentRemoteModelId;
+        return getResolvedVideoModelId(nextChannel);
+      });
     };
     refreshModels();
     window.addEventListener('flyreq-model-registry-updated', refreshModels);

@@ -75,7 +75,12 @@ function getVideoUpstreamLogFilePath(logDir, date = new Date()) {
 function ensureVideoUpstreamLogDir(logDir) {
   const resolved = getVideoUpstreamLogDir(logDir);
   if (!initializedLogDirectories.has(resolved)) {
-    initializedLogDirectories.set(resolved, fs.promises.mkdir(resolved, { recursive: true }));
+    // 目录创建失败时从缓存剔除，避免偶发异常导致后续视频日志永久失效。
+    const initPromise = fs.promises.mkdir(resolved, { recursive: true }).catch((error) => {
+      initializedLogDirectories.delete(resolved);
+      throw error;
+    });
+    initializedLogDirectories.set(resolved, initPromise);
   }
   return initializedLogDirectories.get(resolved);
 }

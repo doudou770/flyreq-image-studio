@@ -148,4 +148,12 @@ describe('视频协议适配器', () => {
     expect(getVideoPollPath('xai', 'request-xai')).toBe('/v1/videos/request-xai');
     expect(normalizeVideoPollResult('xai', { video: { url: 'https://cdn.x.ai/video.mp4' } }, 'https://api.x.ai', 'request-xai')).toEqual({ state: 'completed', remoteUrl: 'https://cdn.x.ai/video.mp4' });
   });
+
+  it('进行中状态携带 url 不误判为完成，并拦截协议相对与非 HTTP 地址', () => {
+    expect(normalizeVideoPollResult('new-api', { status: 'processing', url: 'https://api.example/v1/videos/123' }, 'https://api.example', '123')).toEqual({ state: 'pending' });
+    expect(normalizeVideoPollResult('openai', { status: 'in_progress', url: 'https://api.openai.com/v1/videos/123' }, 'https://api.openai.com', '123')).toEqual({ state: 'pending' });
+    expect(resolveVideoRemoteUrl('//evil.example/video.mp4', 'https://api.example/v1')).toBe('');
+    expect(resolveVideoRemoteUrl('file:///etc/passwd', 'https://api.example/v1')).toBe('');
+    expect(resolveVideoRemoteUrl('outputs/video.mp4', 'https://proxy.example/openai/v1')).toBe('https://proxy.example/openai/v1/outputs/video.mp4');
+  });
 });

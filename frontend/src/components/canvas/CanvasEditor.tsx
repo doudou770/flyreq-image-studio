@@ -54,6 +54,11 @@ type AiTextStreamPayload = {
   type?: string;
   delta?: string;
   response?: { output_text?: string };
+  candidates?: Array<{
+    content?: {
+      parts?: Array<{ text?: string; thought?: boolean }>;
+    };
+  }>;
 };
 
 type CanvasEditorProps = {
@@ -238,8 +243,9 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   >(null);
   const gestureActive = useRef(false);
   const clipboard = useRef<CanvasNodeData[]>([]);
-  const activeGenerationsRef = useRef<Map<string, AbortController>>(new Map());
+  const activeGenerationsRef = useRef<Map<string, { controller: AbortController; sourceNodeId?: string }>>(new Map());
   const retryCooldownRef = useRef<Map<string, number>>(new Map());
+  const aiTextAbortRef = useRef<AbortController | null>(null);
   const [undoStack, setUndoStack] = useState<HistorySnapshot[]>([]);
   const [redoStack, setRedoStack] = useState<HistorySnapshot[]>([]);
 
@@ -251,6 +257,21 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   const [optimizeNodeId, setOptimizeNodeId] = useState<string | null>(null);
   const [optimizeOriginalPrompt, setOptimizeOriginalPrompt] = useState("");
   const optimizeHandleRef = useRef<StreamPromptOptimizeHandle | null>(null);
+
+  // 组件卸载时中止所有未完成的节点轮询、提示词优化和 AI 文本生成请求，避免后台泄漏。
+  useEffect(() => {
+    const activeGenerations = activeGenerationsRef.current;
+    return () => {
+      for (const entry of activeGenerations.values()) {
+        entry.controller.abort();
+      }
+      activeGenerations.clear();
+      optimizeHandleRef.current?.abort();
+      optimizeHandleRef.current = null;
+      aiTextAbortRef.current?.abort();
+      aiTextAbortRef.current = null;
+    };
+  }, []);
 
   // ---- persistence: sync local state to store (store debounces IndexedDB writes) ----
   useEffect(() => {
@@ -740,9 +761,9 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   const startNodeGeneration = useCallback(
     async (nodeId: string, promptText: string, referenceImages: ReferenceImage[], genConfig: CanvasGenerationConfig, sourceNodeId: string) => {
       // 取消该节点之前的任务（如有）
-      activeGenerationsRef.current.get(nodeId)?.abort();
+      activeGenerationsRef.current.get(nodeId)?.controller.abort();
       const controller = new AbortController();
-      activeGenerationsRef.current.set(nodeId, controller);
+      activeGenerationsRef.current.set(nodeId, { controller, sourceNodeId });
 
       // 立即标记节点为提交中状态（同步，确保 UI 即时更新）
       setNodes((prev) => prev.map((node) => (node.id === nodeId ? { ...node, metadata: { ...node.metadata, status: "submitting", errorDetails: undefined, generationTaskId: undefined, generationStartedAt: Date.now() } } : node)));
@@ -775,17 +796,18 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
         }
       } finally {
         activeGenerationsRef.current.delete(nodeId);
-        // 检查该编排节点是否还有其他活跃子任务
+        // 直接基于活跃任务表判断同一编排节点是否仍有进行中的子任务，避免读取旧闭包中的 nodes。
         let hasActive = false;
-        for (const key of activeGenerationsRef.current.keys()) {
-          if (key === nodeId) continue;
-          const n = nodes.find((item) => item.id === key);
-          if (n && n.metadata?.generationStartedAt) { hasActive = true; break; }
+        for (const entry of activeGenerationsRef.current.values()) {
+          if (entry.sourceNodeId === sourceNodeId) {
+            hasActive = true;
+            break;
+          }
         }
         if (!hasActive) setBusy(sourceNodeId, false);
       }
     },
-    [nodes, onRequireApiKey, setBusy],
+    [onRequireApiKey, setBusy],
   );
 
   const runGeneration = useCallback(
@@ -891,7 +913,7 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
         if (result.status === "completed" && result.images?.length) {
           const image = result.images[0];
           const size = fitNodeSize(image.width, image.height, 360, 360);
-          activeGenerationsRef.current.get(node.id)?.abort();
+          activeGenerationsRef.current.get(node.id)?.controller.abort();
           activeGenerationsRef.current.delete(node.id);
           patchNode(node.id, (n) => ({ ...n, width: size.width, height: size.height, metadata: { ...n.metadata, ...storedToMetadata(image, { prompt: n.metadata?.prompt }), generationTaskId: n.metadata?.generationTaskId, generationStartedAt: n.metadata?.generationStartedAt } }));
           showToast("已取回生成结果", "success");
@@ -922,7 +944,7 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
     for (const node of activeNodes) {
       const taskId = node.metadata!.generationTaskId!;
       const controller = new AbortController();
-      activeGenerationsRef.current.set(node.id, controller);
+      activeGenerationsRef.current.set(node.id, { controller });
 
       void (async () => {
         try {
@@ -1145,6 +1167,8 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       const editing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLElement && event.target.isContentEditable);
+      // 在文本输入框或可编辑区域内保留浏览器原生撤销/重做与编辑快捷键，避免误回退整个画布。
+      if (editing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -1156,7 +1180,6 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
         redo();
         return;
       }
-      if (editing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c") {
         clipboard.current = nodes.filter((node) => selectedIds.includes(node.id)).map((node) => ({ ...node, metadata: { ...node.metadata } }));
         return;
@@ -1320,16 +1343,25 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
       setAiTextGenerated("");
       setAiTextError(null);
 
+      aiTextAbortRef.current?.abort();
       const controller = new AbortController();
+      aiTextAbortRef.current = controller;
 
       try {
         const systemPrompt = buildAiTextSystemPrompt(aiTextOriginal);
-        const body = {
-          model: textModel.modelId,
-          stream: true,
-          reasoning: { effort: "low" },
-          input: [{ role: "user", content: [{ type: "input_text" as const, text: `${systemPrompt}\n\n---\n\n用户输入：\n${prompt}` }] }],
-        };
+        const combinedPrompt = `${systemPrompt}\n\n---\n\n用户输入：\n${prompt}`;
+        const isGoogle = textModel.protocol === "google";
+        // 按所选文本模型协议构造 OpenAI Responses 或 Google Gemini 请求体。
+        const body = isGoogle
+          ? {
+              contents: [{ role: "user", parts: [{ text: combinedPrompt }] }],
+            }
+          : {
+              model: textModel.modelId,
+              stream: true,
+              reasoning: { effort: "low" },
+              input: [{ role: "user", content: [{ type: "input_text" as const, text: combinedPrompt }] }],
+            };
 
         const response = await fetch("/api/flyreq/proxy/text", {
           method: "POST",
@@ -1361,6 +1393,19 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
             return;
           }
 
+          if (isGoogle) {
+            const parts = payload.candidates?.[0]?.content?.parts || [];
+            const chunkText = parts
+              .filter((part) => !part.thought && typeof part.text === "string")
+              .map((part) => part.text || "")
+              .join("");
+            if (chunkText) {
+              accumulated += chunkText;
+              setAiTextGenerated(accumulated);
+            }
+            return;
+          }
+
           const eventType = payload.type || event.event;
           if (eventType === "response.output_text.delta") {
             const delta = typeof payload.delta === "string" ? payload.delta : "";
@@ -1384,6 +1429,9 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
           setAiTextError(err instanceof Error ? err.message : "AI 生成失败");
         }
       } finally {
+        if (aiTextAbortRef.current === controller) {
+          aiTextAbortRef.current = null;
+        }
         setAiTextGenerating(false);
       }
     },
@@ -1401,6 +1449,8 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   }, [aiTextGenerated, aiTextTargetNodeId, patchNode]);
 
   const handleAiTextCancel = useCallback(() => {
+    aiTextAbortRef.current?.abort();
+    aiTextAbortRef.current = null;
     setAiTextDialogOpen(false);
     setAiTextTargetNodeId(null);
     setAiTextOriginal("");

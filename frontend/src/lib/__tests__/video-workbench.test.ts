@@ -179,7 +179,7 @@ describe('后端视频任务契约', () => {
     expect(serverSource).toContain("require('./video-protocols')");
     expect(serverSource).toContain('function drainVideoQueue()');
     expect(serverSource).toContain("apiPathname === '/api/flyreq/video-tasks'");
-    expect(serverSource).toContain('function createVideoTaskBatch(payload, files, req)');
+    expect(serverSource).toContain('function createVideoTaskBatch(payload, files, req, options = {})');
     expect(serverSource).toContain('function parseVideoPromptVariants(rawValue, parallelCount)');
     expect(serverSource).toContain('prompt: composeEffectiveVideoPrompt(payload.prompt, promptVariant)');
     expect(serverSource).toContain('enforceQueueCapacity(source, limitConfig, payload.parallelCount, payload.parallelCount)');

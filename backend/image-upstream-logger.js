@@ -72,7 +72,12 @@ function getImageUpstreamLogFilePath(logDir, date = new Date()) {
 function ensureImageUpstreamLogDir(logDir) {
   const resolved = getImageUpstreamLogDir(logDir);
   if (!initializedLogDirectories.has(resolved)) {
-    initializedLogDirectories.set(resolved, fs.promises.mkdir(resolved, { recursive: true }));
+    // 目录创建失败时从缓存剔除，避免偶发权限/磁盘异常导致进程重启前永久无法落盘日志。
+    const initPromise = fs.promises.mkdir(resolved, { recursive: true }).catch((error) => {
+      initializedLogDirectories.delete(resolved);
+      throw error;
+    });
+    initializedLogDirectories.set(resolved, initPromise);
   }
   return initializedLogDirectories.get(resolved);
 }

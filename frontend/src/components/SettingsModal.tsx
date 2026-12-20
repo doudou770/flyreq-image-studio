@@ -93,7 +93,8 @@ type ImageModelKeyGuide = typeof IMAGE_MODEL_KEY_GUIDE;
  * @returns 当前部署为该协议配置的基础地址与预设模型 ID。
  */
 function getVideoProtocolTemplate(protocol: VideoProtocol): { baseUrl: string; presetModelId: string } {
-  return getVideoProtocolConfig().protocols[protocol].settings;
+  const protocols = getVideoProtocolConfig().protocols;
+  return protocols[protocol]?.settings ?? protocols.openai.settings;
 }
 
 /**
@@ -184,7 +185,13 @@ function ModelCatalogControls({ state, catalogId, modelId, modelIdLabel, modelId
             items={catalogOptions}
             value={selectedOption}
             onValueChange={(option) => {
-              if (option) onModelIdChange(option.id);
+              onModelIdChange(option ? option.id : '');
+            }}
+            onInputValueChange={(nextValue, details) => {
+              // 允许手动输入不在列表中的自定义模型 ID，也允许清空输入恢复预设，同时不覆盖下拉项真实 modelId。
+              if (details.reason === 'input-change' || details.reason === 'input-clear') {
+                onModelIdChange(nextValue);
+              }
             }}
             itemToStringLabel={(option) => option ? optionLabel(option) : ''}
             itemToStringValue={(option) => option?.id || ''}
@@ -1182,7 +1189,7 @@ export function SettingsModal({ isOpen, onClose, onApiKeyChange, externalModelCo
   const selectedImageOutputSizes: ImageModelConfig['maxOutputSize'][] = selectedImageModel
     ? getImageModelOutputSizes({
         ...selectedImageModel,
-        maxOutputSize: BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset].maxOutputSize,
+        maxOutputSize: (BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset] ?? BUILTIN_IMAGE_PRESETS['gpt-image-2']).maxOutputSize,
       })
     : ['1K'];
 
@@ -1318,7 +1325,7 @@ export function SettingsModal({ isOpen, onClose, onApiKeyChange, externalModelCo
                         catalogId={selectedImageModel.id}
                         modelId={selectedImageModel.modelId}
                         modelIdLabel={t('settings.modelId')}
-                        modelIdPlaceholder={BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset].modelId}
+                        modelIdPlaceholder={(BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset] ?? BUILTIN_IMAGE_PRESETS['gpt-image-2']).modelId}
                         modelIdHint={t('settings.modelIdPresetHint')}
                         fetchLabel={t('settings.fetchModels')}
                         fetchingLabel={t('settings.fetchingModels')}

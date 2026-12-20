@@ -300,7 +300,7 @@ describe('submitTextToImage', () => {
       },
     ]);
     expect(actions.addJob).toHaveBeenCalledTimes(3);
-    expect(actions.addJob.mock.calls.map(([createdJob]) => ({
+    expect(vi.mocked(actions.addJob).mock.calls.map(([createdJob]) => ({
       parallelCount: createdJob.parallelCount,
       promptVariants: createdJob.promptVariants,
       effectivePrompt: createdJob.effectivePrompt,
@@ -334,7 +334,7 @@ describe('submitTextToImage', () => {
       prompt: '',
       effectivePrompts: promptVariants,
     }));
-    const createdJobs = actions.addJob.mock.calls.map(([createdJob]) => createdJob as StoredJob);
+    const createdJobs = vi.mocked(actions.addJob).mock.calls.map(([createdJob]) => createdJob);
     expect([...createdJobs].sort(compareStoredJobsByDisplayOrder).map(createdJob => ({
       batchIndex: createdJob.batchIndex,
       effectivePrompt: createdJob.effectivePrompt,
@@ -424,7 +424,7 @@ describe('submitImageToImage', () => {
       },
     ]);
     expect(actions.addJob).toHaveBeenCalledTimes(2);
-    expect(actions.addJob.mock.calls.map(([createdJob]) => createdJob.effectivePrompt)).toEqual([
+    expect(vi.mocked(actions.addJob).mock.calls.map(([createdJob]) => createdJob.effectivePrompt)).toEqual([
       '将参考图改为水彩画\n\n本张图要求：\n铅笔素描',
       '将参考图改为水彩画\n\n本张图要求：\n水彩风',
     ]);

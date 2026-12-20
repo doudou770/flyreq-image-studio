@@ -151,7 +151,8 @@ function getTextEntryName(asset: TextAsset): string {
 
 function matchesAsset(asset: AssetItem, query: string, tag: string, source: string, kind: string): boolean {
   if (tag === PROMPT_TAG && !isTextAsset(asset)) return false;
-  if (tag && tag !== PROMPT_TAG && (!isImageAsset(asset) || !asset.tags.includes(tag))) return false;
+  // 允许视频与音频素材参与标签筛选，仅排除无自定义标签数组的纯文本提示词素材。
+  if (tag && tag !== PROMPT_TAG && (isTextAsset(asset) || !asset.tags.includes(tag))) return false;
   if (source && asset.sourceKind !== source) return false;
   if (kind && asset.kind !== kind && !(kind === 'image' && isImageAsset(asset))) return false;
   const q = query.trim().toLowerCase();
@@ -614,17 +615,33 @@ export function AssetsWorkspace({ wideMode = false, active = true }: AssetsWorks
     setPacking(true);
     try {
       const zip = new JSZip();
+      const usedNames = new Set<string>();
+      /** 为 ZIP 内的同名素材自动追加序号后缀，避免后写入的文件覆盖先前素材。 */
+      const allocateUniqueEntryName = (rawName: string): string => {
+        if (!usedNames.has(rawName)) {
+          usedNames.add(rawName);
+          return rawName;
+        }
+        const dotIndex = rawName.lastIndexOf('.');
+        const base = dotIndex > 0 ? rawName.slice(0, dotIndex) : rawName;
+        const ext = dotIndex > 0 ? rawName.slice(dotIndex) : '';
+        let suffix = 2;
+        while (usedNames.has(`${base}-${suffix}${ext}`)) suffix++;
+        const unique = `${base}-${suffix}${ext}`;
+        usedNames.add(unique);
+        return unique;
+      };
       let readme = `${t('assets.title')}\n\n`;
       let count = 0;
       for (const asset of assets.filter(item => selectedAssetIds.has(item.id))) {
         if (isTextAsset(asset)) {
-          zip.file(getTextEntryName(asset), asset.content);
+          zip.file(allocateUniqueEntryName(getTextEntryName(asset)), asset.content);
           count++;
           continue;
         }
         const blob = await getAssetBlob(asset.id);
         if (!blob) continue;
-        const fileName = getZipEntryName(asset);
+        const fileName = allocateUniqueEntryName(getZipEntryName(asset));
         zip.file(fileName, blob);
         readme += `${fileName}\n`;
         readme += `  ${t('assets.name')}: ${asset.name}\n`;
@@ -670,6 +687,7 @@ export function AssetsWorkspace({ wideMode = false, active = true }: AssetsWorks
       const imageDataUrl = await prepareAssetMetadataImage(editingAsset, blob);
       const suggestion = await generateAssetMetadata({
         apiKey: textModel.apiKey,
+        protocol: textModel.protocol,
         baseUrl: textModel.baseUrl,
         model: textModel.modelId,
         imageDataUrl,

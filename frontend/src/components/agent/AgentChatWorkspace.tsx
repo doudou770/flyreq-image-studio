@@ -164,7 +164,7 @@ export function AgentChatWorkspace({ wideMode = false, disabled = false, onConfi
   const intentRecognition = agent.intentRecognition;
 
   // ===== 用户参数状态（持久化到 localStorage）=====
-  const savedParams = loadJsonFromStorage<AgentParamsSettings>(AGENT_PARAMS_KEY);
+  const savedParams = useMemo(() => loadJsonFromStorage<AgentParamsSettings>(AGENT_PARAMS_KEY), []);
   const initialUserModel = normalizeModel(savedParams.model || agent.imageModel);
   const initialUserOutputSizes = getValidOutputSizes(initialUserModel);
   const initialUserOutputSize: OutputSize = savedParams.outputSize && initialUserOutputSizes.includes(savedParams.outputSize)
@@ -460,14 +460,15 @@ export function AgentChatWorkspace({ wideMode = false, disabled = false, onConfi
       setMissingApiKeyDialogOpen(true);
       return;
     }
-    if (!canSend && uploads.length === 0 && text.trim().length === 0) return;
+    // 忙碌或上传中时禁止清空编辑器并提交，避免草稿和附件被静默丢弃。
+    if (busy || uploading || (uploads.length === 0 && text.trim().length === 0)) return;
     const currentUploads = uploads;
     const editor = editorRef.current;
     if (editor) editor.clear();
     setHasEditorContent(false);
     setUploads([]);
     void agent.sendMessage(text, currentUploads, imageRefs);
-  }, [agent, canSend, uploads]);
+  }, [agent, busy, uploading, uploads]);
 
   // 提示词优化
   const [optimizeOpen, setOptimizeOpen] = useState(false);

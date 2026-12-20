@@ -128,24 +128,37 @@ export function useWorkspaceJobs() {
   }, [persistJobs]);
 
   const failJob = useCallback(async (jobId: string, error: string, options?: FailJobOptions) => {
-    let failedJob: StoredJob | null = null;
-    persistJobs(prev => prev.map(job => {
-      if (job.id !== jobId) return job;
-      const classification = classifyFailureFromMessage(error);
-      const terminal = options?.terminal ?? classification.terminal;
-      failedJob = {
-        ...job,
-        status: 'failed',
-        error,
-        networkError: classification.reason === 'network',
-        terminal,
-        completed_at: options?.completedAt || new Date().toISOString(),
-        sseResponses: options?.sseResponses ?? job.sseResponses,
-        sseRequests: options?.sseRequests ?? job.sseRequests,
-      };
-      return failedJob;
-    }));
+    const existingJob = jobsRef.current.find(job => job.id === jobId);
+    const classification = classifyFailureFromMessage(error);
+    const terminal = options?.terminal ?? classification.terminal;
+    const completedAt = options?.completedAt || new Date().toISOString();
+    const failedJob: StoredJob | null = existingJob
+      ? {
+          ...existingJob,
+          status: 'failed',
+          error,
+          networkError: classification.reason === 'network',
+          terminal,
+          completed_at: completedAt,
+          sseResponses: options?.sseResponses ?? existingJob.sseResponses,
+          sseRequests: options?.sseRequests ?? existingJob.sseRequests,
+        }
+      : null;
 
+    persistJobs(prev => prev.map(job => (job.id === jobId
+      ? {
+          ...job,
+          status: 'failed',
+          error,
+          networkError: classification.reason === 'network',
+          terminal,
+          completed_at: completedAt,
+          sseResponses: options?.sseResponses ?? job.sseResponses,
+          sseRequests: options?.sseRequests ?? job.sseRequests,
+        }
+      : job)));
+
+    // 直接使用同步构造的 failedJob 落库，避免 React 批处理延迟 updater 导致跳过 IndexedDB 持久化。
     if (failedJob) {
       await saveImage(failedJob).catch(reportWorkspaceStorageError);
     }
