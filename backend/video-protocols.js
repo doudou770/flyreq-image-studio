@@ -161,16 +161,30 @@ function getVideoPollPath(protocol, taskId) {
  */
 function resolveVideoRemoteUrl(remoteUrl, baseUrl) {
   const value = String(remoteUrl || '').trim();
-  if (!value) return '';
+  // 拦截空值及协议相对地址（//host/...），防止被误解析到非预期外部域名。
+  if (!value || value.startsWith('//')) return '';
 
   try {
-    return new URL(value).toString();
+    const parsed = new URL(value);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return '';
+    return parsed.toString();
   } catch {
-    const base = new URL(String(baseUrl || '').trim());
-    const path = value.startsWith('/') ? value : `/${value}`;
-    return new URL(path, base.origin).toString();
+    try {
+      const base = new URL(String(baseUrl || '').trim());
+      if (base.protocol !== 'http:' && base.protocol !== 'https:') return '';
+      if (value.startsWith('/')) {
+        return new URL(value, base.origin).toString();
+      }
+      // 无前导斜杠的相对路径基于完整 baseUrl 解析，保留代理路径前缀。
+      const normalizedBase = base.toString().endsWith('/') ? base.toString() : `${base.toString()}/`;
+      return new URL(value, normalizedBase).toString();
+    } catch {
+      return '';
+    }
   }
 }
+
+const ACTIVE_VIDEO_POLL_STATUSES = new Set(['queued', 'pending', 'processing', 'in_progress', 'running', 'submitted']);
 
 /**
  * 规范化三种协议的任务状态与结果下载地址。
@@ -183,10 +197,16 @@ function resolveVideoRemoteUrl(remoteUrl, baseUrl) {
 function normalizeVideoPollResult(protocol, data, baseUrl, taskId) {
   const status = String(data?.status || '').toLowerCase();
   if (['failed', 'cancelled', 'expired'].includes(status)) return { state: 'failed' };
+  // 明确处于进行中的状态不得把响应中的自引用 data.url 误判为已完成视频地址。
+  if (ACTIVE_VIDEO_POLL_STATUSES.has(status)) return { state: 'pending' };
 
   // 不论请求协议为何，优先识别第三方兼容服务常见的两种直接结果地址。
-  const remoteUrl = [data?.video?.url, data?.url].find(value => typeof value === 'string' && value.trim());
-  if (remoteUrl) return { state: 'completed', remoteUrl: resolveVideoRemoteUrl(remoteUrl, baseUrl) };
+  const rawRemoteUrl = [data?.video?.url, data?.url].find(value => typeof value === 'string' && value.trim());
+  if (rawRemoteUrl) {
+    const resolvedUrl = resolveVideoRemoteUrl(rawRemoteUrl, baseUrl);
+    if (resolvedUrl) return { state: 'completed', remoteUrl: resolvedUrl };
+    if (status === 'completed') return { state: 'invalid' };
+  }
 
   // OpenAI 官方完成态不返回结果 URL，需要通过同一任务的 content 端点下载。
   if (status === 'completed' && protocol === 'openai') {

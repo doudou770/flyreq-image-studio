@@ -7,8 +7,10 @@ const Database = require('better-sqlite3');
 const sharp = require('sharp');
 const { WebSocketServer } = require('ws');
 const Busboy = require('busboy');
-const { Readable } = require('stream');
+const { Readable, Transform } = require('stream');
 const { pipeline } = require('stream/promises');
+const dns = require('dns');
+const net = require('net');
 const { createXaiImagineRequestInit, getXaiImagineEndpoint } = require('./xai-imagine');
 const { flushDailyFileLogs, installDailyFileLogger, isDailyFileLogEnabled } = require('./daily-file-logger');
 const { createVideoRequest, formatVideoResolution, getCreatedVideoTaskId, getVideoDownloadHeaders, getVideoPollPath, normalizeVideoPollResult } = require('./video-protocols');
@@ -143,13 +145,20 @@ function parseEnvFiles() {
 // getQueueStats / 建任务 / 队列广播 / WS 订阅 / 出图前都走它（单次 getQueueStats
 // 触发 3 次读盘），在事件循环上造成不必要的同步 IO。1 秒对"改 .env 实时生效"
 // 而言对人类无感，符合 README 承诺。
+// 在 loadEnvFile 写入 process.env 之前快照宿主环境变量，确保 .env 删除/注释变量后热更新可真正回落。
+const BASE_PROCESS_ENV = { ...process.env };
+
 let _runtimeEnvCache = { values: null, expiresAt: 0 };
 
+/**
+ * 获取当前生效的运行时环境变量（带 1 秒缓存），支持 .env 修改与删除热生效。
+ * @returns {Record<string, string | undefined>} 合并后的环境变量映射。
+ */
 function getRuntimeEnv() {
   const now = Date.now();
   if (!_runtimeEnvCache.values || now >= _runtimeEnvCache.expiresAt) {
     _runtimeEnvCache = {
-      values: { ...process.env, ...parseEnvFiles() },
+      values: { ...BASE_PROCESS_ENV, ...parseEnvFiles() },
       expiresAt: now + 1000,
     };
   }
@@ -215,6 +224,99 @@ function stripProtocolVersionSuffix(protocol, url) {
   const normalized = normalizeBaseUrl(url);
   const suffix = getProtocolVersionSuffix(protocol, normalized);
   return suffix ? normalized.slice(0, -suffix.length) : normalized;
+}
+
+/**
+ * 判断 IPv4/IPv6 地址是否属于云元数据链路本地地址或未指定地址（始终禁止访问）。
+ * @param {string} ip 规范化后的 IP 字面量。
+ * @returns {boolean} 命中链路本地/元数据网段时返回 true。
+ */
+function isMetadataOrUnspecifiedIp(ip) {
+  const normalized = String(ip || '').toLowerCase().replace(/^::ffff:/, '');
+  if (!normalized) return true;
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map(Number);
+    // 拦截 0.0.0.0/8 与 169.254.0.0/16（AWS/GCP/Azure/阿里云元数据段）
+    return parts[0] === 0 || (parts[0] === 169 && parts[1] === 254);
+  }
+  if (net.isIPv6(normalized)) {
+    return normalized === '::' || normalized.startsWith('fe80:') || normalized.startsWith('fe8') || normalized.startsWith('fe9') || normalized.startsWith('fea') || normalized.startsWith('feb');
+  }
+  return false;
+}
+
+/**
+ * 判断 IPv4/IPv6 地址是否属于环回或私网内网段（用于公开部署开启 FLYREQ_BLOCK_PRIVATE_UPSTREAM 时的 SSRF 防护）。
+ * @param {string} ip 规范化后的 IP 字面量。
+ * @returns {boolean} 属于环回或私网地址时返回 true。
+ */
+function isPrivateOrLoopbackIp(ip) {
+  const normalized = String(ip || '').toLowerCase().replace(/^::ffff:/, '');
+  if (isMetadataOrUnspecifiedIp(normalized)) return true;
+  if (net.isIPv4(normalized)) {
+    const parts = normalized.split('.').map(Number);
+    return parts[0] === 127
+      || parts[0] === 10
+      || (parts[0] === 172 && parts[1] >= 16 && parts[1] <= 31)
+      || (parts[0] === 192 && parts[1] === 168)
+      || (parts[0] === 100 && parts[1] >= 64 && parts[1] <= 127);
+  }
+  if (net.isIPv6(normalized)) {
+    return normalized === '::1' || normalized.startsWith('fc') || normalized.startsWith('fd');
+  }
+  return false;
+}
+
+/**
+ * 校验出站上游地址的协议、路径完整性及 SSRF 安全边界。
+ * @param {string} rawUrl 待访问的上游地址。
+ * @param {{ rejectQueryAndHash?: boolean, allowRewrittenTarget?: boolean }} [options] 校验选项。
+ * @returns {Promise<URL>} 通过安全校验的 URL 对象。
+ */
+async function assertSafeOutboundUrl(rawUrl, options = {}) {
+  let parsed;
+  try {
+    parsed = new URL(String(rawUrl || '').trim());
+  } catch {
+    throw createHttpError(400, 'INVALID_UPSTREAM_URL', '上游地址格式无效');
+  }
+  if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') {
+    throw createHttpError(400, 'INVALID_UPSTREAM_URL', '上游地址仅支持 http 或 https 协议');
+  }
+  // 禁止在 baseUrl 中夹带查询参数或片段（#），防止吞掉服务端拼接的 API 路径。
+  if (options.rejectQueryAndHash && (parsed.search || parsed.hash)) {
+    throw createHttpError(400, 'INVALID_UPSTREAM_URL', '上游基础地址不能包含查询参数或片段标识');
+  }
+  if (options.allowRewrittenTarget) return parsed;
+
+  const hostname = parsed.hostname.replace(/^\[|\]$/g, '');
+  const blockPrivate = parseBooleanEnv(getRuntimeEnv().FLYREQ_BLOCK_PRIVATE_UPSTREAM, false);
+  const checkIp = (ip) => {
+    if (isMetadataOrUnspecifiedIp(ip)) {
+      throw createHttpError(400, 'BLOCKED_UPSTREAM_URL', '禁止访问云元数据或无效内网地址');
+    }
+    if (blockPrivate && isPrivateOrLoopbackIp(ip)) {
+      throw createHttpError(400, 'BLOCKED_UPSTREAM_URL', '禁止访问私网或本机上游地址');
+    }
+  };
+
+  if (net.isIP(hostname)) {
+    checkIp(hostname);
+    return parsed;
+  }
+  if (blockPrivate && (hostname.toLowerCase() === 'localhost' || hostname.toLowerCase().endsWith('.localhost'))) {
+    throw createHttpError(400, 'BLOCKED_UPSTREAM_URL', '禁止访问私网或本机上游地址');
+  }
+  try {
+    const records = await dns.promises.lookup(hostname, { all: true });
+    for (const record of records) {
+      checkIp(record.address);
+    }
+  } catch (error) {
+    if (isHttpError(error)) throw error;
+    // DNS 瞬时解析失败交由后续 fetch 统一报网络错误，避免误判为安全拦截。
+  }
+  return parsed;
 }
 
 function appendProtocolApiPath(protocol, baseUrl, apiPath) {
@@ -518,13 +620,24 @@ function isHttpError(error) {
   return error && typeof error.statusCode === 'number' && typeof error.code === 'string';
 }
 
+/**
+ * 获取当前请求的客户端 IP；默认仅信任直连地址，开启 FLYREQ_TRUST_PROXY 后才解析代理转发头。
+ * @param {import('http').IncomingMessage} req HTTP 请求对象。
+ * @returns {string} 规范化后的客户端 IP。
+ */
 function getClientIp(req) {
-  const forwardedFor = req?.headers?.['x-forwarded-for'];
-  const firstForwarded = Array.isArray(forwardedFor) ? forwardedFor[0] : forwardedFor;
-  const ip = String(firstForwarded || '').split(',')[0].trim()
-    || req?.socket?.remoteAddress
-    || 'unknown';
-  return ip.replace(/^::ffff:/, '');
+  const trustProxy = parseBooleanEnv(getRuntimeEnv().FLYREQ_TRUST_PROXY, false);
+  let ip = req?.socket?.remoteAddress || 'unknown';
+  if (trustProxy) {
+    const forwardedFor = req?.headers?.['x-forwarded-for'];
+    const rawForwarded = Array.isArray(forwardedFor) ? forwardedFor.join(',') : String(forwardedFor || '');
+    const hops = rawForwarded.split(',').map(part => part.trim()).filter(Boolean);
+    // 取最右侧由可信反向代理追加的客户端地址，降低客户端伪造左侧 X-Forwarded-For 的风险。
+    if (hops.length > 0) {
+      ip = hops[hops.length - 1];
+    }
+  }
+  return String(ip || 'unknown').replace(/^::ffff:/, '');
 }
 
 function hashApiKey(apiKey) {
@@ -690,36 +803,46 @@ async function waitForXaiImagineRequestSlot(apiKey) {
   }
 }
 
+/**
+ * 解析上游 429 响应的 Retry-After 等待时间并施加上限，防止长时间占死并发槽或 32 位定时器溢出。
+ * @param {Response} response 上游 HTTP 响应对象。
+ * @returns {number} 限制在安全范围内的重试等待毫秒数。
+ */
 function getRetryAfterDelayMs(response) {
+  const maxDelayMs = parseIntegerEnv(getRuntimeEnv().FLYREQ_XAI_MAX_RETRY_AFTER_MS, 60_000, { min: 1000, max: 300_000 });
   const retryAfter = response.headers.get('retry-after');
   const seconds = Number(retryAfter);
-  if (Number.isFinite(seconds) && seconds > 0) return Math.ceil(seconds * 1000);
+  if (Number.isFinite(seconds) && seconds > 0) {
+    return Math.min(maxDelayMs, Math.ceil(seconds * 1000));
+  }
 
   const retryAt = retryAfter ? Date.parse(retryAfter) : Number.NaN;
-  return Number.isFinite(retryAt)
+  const delayMs = Number.isFinite(retryAt)
     ? Math.max(0, retryAt - Date.now())
     : XAI_IMAGINE_DEFAULT_RETRY_DELAY_MS;
+  return Math.min(maxDelayMs, delayMs);
 }
 
 function cleanupTaskRuntimeState(taskId) {
   const source = taskSources.get(taskId);
   if (source) {
-    // 递减 IP 计数
+    const slotCount = Math.max(1, Number(source.slotCount) || 1);
+    // 按任务实际占用的槽位数递减 IP 计数
     if (source.ip) {
       const ipCount = pendingCountByIp.get(source.ip) || 0;
-      if (ipCount <= 1) {
+      if (ipCount <= slotCount) {
         pendingCountByIp.delete(source.ip);
       } else {
-        pendingCountByIp.set(source.ip, ipCount - 1);
+        pendingCountByIp.set(source.ip, ipCount - slotCount);
       }
     }
-    // 递减 apiKeyHash 计数
+    // 按任务实际占用的槽位数递减 apiKeyHash 计数
     if (source.apiKeyHash) {
       const hashCount = pendingCountByApiKeyHash.get(source.apiKeyHash) || 0;
-      if (hashCount <= 1) {
+      if (hashCount <= slotCount) {
         pendingCountByApiKeyHash.delete(source.apiKeyHash);
       } else {
-        pendingCountByApiKeyHash.set(source.apiKeyHash, hashCount - 1);
+        pendingCountByApiKeyHash.set(source.apiKeyHash, hashCount - slotCount);
       }
     }
   }
@@ -748,8 +871,18 @@ function consumeRateLimit(bucketKey, maxRequests, windowMs) {
     return { allowed: false, retryAfterSeconds: Math.ceil(windowMs / 1000) };
   }
   const now = Date.now();
+  const maxBuckets = parseIntegerEnv(getRuntimeEnv().FLYREQ_RATE_LIMIT_MAX_BUCKETS, 10_000, { min: 100, max: 200_000 });
   const existing = rateLimitBuckets.get(bucketKey);
   if (!existing || now - existing.windowStart >= windowMs) {
+    // 桶数量超限时先清理过期项再淘汰最旧项，防止异常高频来源导致内存无限增长。
+    if (!existing && rateLimitBuckets.size >= maxBuckets) {
+      cleanupRateLimitBuckets();
+      while (rateLimitBuckets.size >= maxBuckets) {
+        const oldestKey = rateLimitBuckets.keys().next().value;
+        if (!oldestKey) break;
+        rateLimitBuckets.delete(oldestKey);
+      }
+    }
     rateLimitBuckets.set(bucketKey, { windowStart: now, count: 1 });
     return { allowed: true, retryAfterSeconds: 0 };
   }
@@ -775,13 +908,25 @@ function cleanupRateLimitBuckets() {
   }
 }
 
-function enforceRateLimit(req, body, config) {
+/**
+ * 仅对 IP 维度执行限流检查（用于代理接口和大体积 multipart 上传解析前的前置拦截）。
+ * @param {import('http').IncomingMessage} req HTTP 请求对象。
+ * @param {ReturnType<typeof getLimitConfig>} config 运行时限流配置。
+ * @param {string} [namespace] 限流命名空间前缀。
+ * @returns {string} 通过校验的客户端 IP。
+ */
+function enforceIpRateLimit(req, config, namespace = 'ip') {
   const ip = getClientIp(req);
-  const apiKeyHash = hashApiKey(body.apiKey);
-  const ipLimit = consumeRateLimit(`ip:${ip}`, config.maxRequestsPerIp, config.rateLimitWindowMs);
+  const ipLimit = consumeRateLimit(`${namespace}:${ip}`, config.maxRequestsPerIp, config.rateLimitWindowMs);
   if (!ipLimit.allowed) {
     throw createHttpError(429, 'RATE_LIMITED', LIMIT_ERROR_MESSAGES.rateLimited, Math.max(config.retryAfterSeconds, ipLimit.retryAfterSeconds));
   }
+  return ip;
+}
+
+function enforceRateLimit(req, body, config, options = {}) {
+  const ip = options.precheckedIp || enforceIpRateLimit(req, config);
+  const apiKeyHash = hashApiKey(body.apiKey);
   const apiKeyLimit = consumeRateLimit(`api:${apiKeyHash}`, config.maxRequestsPerApiKey, config.rateLimitWindowMs);
   if (!apiKeyLimit.allowed) {
     throw createHttpError(429, 'RATE_LIMITED', LIMIT_ERROR_MESSAGES.rateLimited, Math.max(config.retryAfterSeconds, apiKeyLimit.retryAfterSeconds));
@@ -992,8 +1137,7 @@ function sendVideoFile(req, res, filePath) {
   const mimeType = ext === '.webm' ? 'video/webm' : ext === '.mov' ? 'video/quicktime' : 'video/mp4';
   const range = String(req.headers.range || '');
   if (!range) {
-    res.writeHead(200, { 'Content-Type': mimeType, 'Content-Length': stat.size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=3600' });
-    fs.createReadStream(filePath).pipe(res);
+    pipeFileToResponse(res, filePath, 200, { 'Content-Type': mimeType, 'Content-Length': stat.size, 'Accept-Ranges': 'bytes', 'Cache-Control': 'private, max-age=3600' });
     return;
   }
   const match = range.match(/^bytes=(\d*)-(\d*)$/);
@@ -1016,14 +1160,13 @@ function sendVideoFile(req, res, filePath) {
     res.end();
     return;
   }
-  res.writeHead(206, {
+  pipeFileToResponse(res, filePath, 206, {
     'Content-Type': mimeType,
     'Content-Length': end - start + 1,
     'Content-Range': `bytes ${start}-${end}/${stat.size}`,
     'Accept-Ranges': 'bytes',
     'Cache-Control': 'private, max-age=3600',
-  });
-  fs.createReadStream(filePath, { start, end }).pipe(res);
+  }, { start, end });
 }
 
 function getImageMimeType(format, fallback = 'image/png') {
@@ -1186,6 +1329,7 @@ async function enforceGeneratedImageLayout(imageBuffer, mimeType, request) {
 }
 
 async function downloadUrlToDisk(taskId, itemIndex, subIndex, imageUrl, options = {}) {
+  await assertSafeOutboundUrl(imageUrl);
   const headers = {};
   if (options.apiKey && shouldAuthorizeRemoteImageDownload(imageUrl, options.request)) {
     headers.Authorization = `Bearer ${options.apiKey}`;
@@ -1331,8 +1475,12 @@ function initDatabase() {
 }
 
 function sendJson(res, statusCode, body, extraHeaders = {}) {
-  // 客户端中止请求后响应可能已经销毁；错误处理不能再次写入已关闭的响应流。
+  // 客户端中止请求或响应头已发送后不得再次 writeHead，避免抛出 ERR_HTTP_HEADERS_SENT 拖垮进程。
   if (res.destroyed || res.writableEnded) return;
+  if (res.headersSent) {
+    res.end();
+    return;
+  }
   res.writeHead(statusCode, {
     'Content-Type': 'application/json; charset=utf-8',
     'Cache-Control': 'no-store',
@@ -1377,19 +1525,40 @@ function getContentType(filePath) {
 
 // 统一的文件流响应：必须挂 'error' 监听，否则流中途出错（文件被删 / EACCES /
 // 磁盘错）会抛出未捕获异常拖垮整个进程。头已发出时只能断开连接。
-function pipeFileToResponse(res, filePath, statusCode, headers) {
-  const stream = fs.createReadStream(filePath);
+/**
+ * 安全地将本地文件以流形式写入 HTTP 响应，处理并发删除、读取异常与客户端提前断连的 FD 回收。
+ * @param {import('http').ServerResponse} res HTTP 响应对象。
+ * @param {string} filePath 本地文件路径。
+ * @param {number} statusCode 响应状态码（如 200 或 206）。
+ * @param {Record<string, string | number>} headers 响应头。
+ * @param {Parameters<typeof fs.createReadStream>[1]} [streamOptions] 可选读取范围参数。
+ * @returns {void}
+ */
+function pipeFileToResponse(res, filePath, statusCode, headers, streamOptions) {
+  const stream = fs.createReadStream(filePath, streamOptions);
   stream.on('error', error => {
     console.warn(`[static] 文件流读取失败: ${filePath}`, error?.message || error);
-    if (!res.headersSent) {
-      res.writeHead(500, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Internal Server Error');
-    } else {
+    if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+      const code = error?.code === 'ENOENT' ? 404 : 500;
+      res.writeHead(code, { 'Content-Type': 'text/plain; charset=utf-8' });
+      res.end(code === 404 ? 'Not Found' : 'Internal Server Error');
+    } else if (!res.destroyed) {
       res.destroy(error);
     }
   });
-  res.writeHead(statusCode, headers);
-  stream.pipe(res);
+  // 客户端中止下载或拖拽视频进度条取消 Range 请求时及时销毁文件流，避免泄漏文件描述符。
+  res.on('close', () => {
+    if (!stream.destroyed) stream.destroy();
+  });
+  // 在文件句柄确认打开后再发送响应头，确保 ENOENT/EACCES 时能正确返回 404/500。
+  stream.once('open', () => {
+    if (res.destroyed || res.writableEnded) {
+      stream.destroy();
+      return;
+    }
+    res.writeHead(statusCode, headers);
+    stream.pipe(res);
+  });
 }
 
 function serveStatic(req, res, pathname) {
@@ -1460,6 +1629,12 @@ function readJsonBody(req) {
         reject(new Error('请求 JSON 格式无效'));
       }
     });
+    req.on('aborted', () => {
+      if (aborted) return;
+      aborted = true;
+      raw = '';
+      reject(createHttpError(400, 'REQUEST_ABORTED', '客户端在请求体传输完成前断开连接'));
+    });
     req.on('error', reject);
   });
 }
@@ -1471,8 +1646,9 @@ function readJsonBody(req) {
  */
 function normalizeError(error) {
   const message = error instanceof Error ? error.message : String(error);
+  const maxUpstreamChars = parseIntegerEnv(getRuntimeEnv().FLYREQ_MAX_ERROR_MESSAGE_CHARS, 1000, { min: 200, max: 10_000 });
   if (message.startsWith('上游服务错误')) {
-    return message;
+    return message.length > maxUpstreamChars ? `${message.slice(0, maxUpstreamChars)}…` : message;
   }
   if (/failed to fetch|fetch failed|networkerror|network request failed|load failed|network connection was lost|econnreset|socket hang up|terminated/i.test(message)) {
     return '网络连接失败。请检查服务器网络连接或稍后重试。';
@@ -1542,9 +1718,15 @@ function readVideoMultipartBody(req) {
       });
     });
     busboy.on('filesLimit', () => { failure ||= new Error('参考附件数量超过限制'); });
-    busboy.on('error', reject);
+    const cleanupMultipart = (error) => {
+      req.unpipe(busboy);
+      if (!busboy.destroyed) busboy.destroy();
+      reject(error);
+    };
+    busboy.on('error', cleanupMultipart);
     busboy.on('finish', () => failure ? reject(failure) : resolve({ fields, files }));
-    req.on('aborted', () => reject(createHttpError(400, 'REQUEST_ABORTED', '客户端在上传完成前断开连接')));
+    req.on('error', cleanupMultipart);
+    req.on('aborted', () => cleanupMultipart(createHttpError(400, 'REQUEST_ABORTED', '客户端在上传完成前断开连接')));
     req.pipe(busboy);
   });
 }
@@ -1826,12 +2008,13 @@ function buildTaskRequestForDb(body, parallelCount = body.parallelCount, promptV
  * @param source 限流和待处理统计使用的请求来源。
  * @returns 无返回值，任务会进入待调度队列。
  */
-function registerTaskRuntimeState(taskId, apiKey, images, source) {
+function registerTaskRuntimeState(taskId, apiKey, images, source, slotCount = 1) {
+  const normalizedSlotCount = Math.max(1, Math.trunc(Number(slotCount)) || 1);
   apiKeys.set(taskId, apiKey);
   taskRefImages.set(taskId, images);
-  taskSources.set(taskId, source);
-  if (source.ip) pendingCountByIp.set(source.ip, (pendingCountByIp.get(source.ip) || 0) + 1);
-  if (source.apiKeyHash) pendingCountByApiKeyHash.set(source.apiKeyHash, (pendingCountByApiKeyHash.get(source.apiKeyHash) || 0) + 1);
+  taskSources.set(taskId, { ...source, slotCount: normalizedSlotCount });
+  if (source.ip) pendingCountByIp.set(source.ip, (pendingCountByIp.get(source.ip) || 0) + normalizedSlotCount);
+  if (source.apiKeyHash) pendingCountByApiKeyHash.set(source.apiKeyHash, (pendingCountByApiKeyHash.get(source.apiKeyHash) || 0) + normalizedSlotCount);
   queue.push(taskId);
 }
 
@@ -1868,7 +2051,7 @@ function createTask(body, req) {
   });
   tx();
 
-  registerTaskRuntimeState(taskId, body.apiKey, body.images, source);
+  registerTaskRuntimeState(taskId, body.apiKey, body.images, source, body.parallelCount);
   broadcastTask(taskId);
   broadcastQueueStatus();
   drainQueue();
@@ -2264,9 +2447,9 @@ function notifyImageSseResponse(options) {
   }
 }
 
-async function parseGptImageResponse(response) {
+async function parseGptImageResponse(response, preloadedText) {
   const isEventStream = isImageEventStreamResponse(response);
-  const responseText = await response.text();
+  const responseText = typeof preloadedText === 'string' ? preloadedText : await response.text();
 
   if (!response.ok) {
     throw new Error(`${getUpstreamHttpErrorPrefix(response.status)}：${responseText}`);
@@ -2317,8 +2500,9 @@ async function requestGptImage(apiKey, request, resolvedSize, options = {}) {
   logImageRequestUrl('openai', request.model, url, { size: resolvedSize || 'auto' });
   logImageUpstreamRequest('generate', url, requestInit, logContext, imageLogOptions);
   const response = await fetchWithTimeout(url, requestInit);
+  // 只读取一次响应正文并复用于日志与解析，避免 4K base64 场景下 clone().text() 双倍占用内存。
+  const responseText = await response.text();
   if (imageLogOptions.enabled) {
-    const responseText = await response.clone().text();
     logImageUpstreamResponse('generate', url, response, responseText, logContext, {
       ...imageLogOptions,
       isError: !response.ok,
@@ -2327,7 +2511,7 @@ async function requestGptImage(apiKey, request, resolvedSize, options = {}) {
   const usesSse = isImageEventStreamResponse(response);
   if (usesSse) notifyImageSseResponse(options);
   try {
-    return { image: await parseGptImageResponse(response), usesSse };
+    return { image: await parseGptImageResponse(response, responseText), usesSse };
   } catch (error) {
     if (resolvedSize && error instanceof Error) {
       error.message = `${error.message}（FlyReq 实际发送尺寸：${resolvedSize}）`;
@@ -2361,8 +2545,8 @@ async function requestXaiImagineImage(apiKey, request, options = {}) {
     const attemptContext = { ...logContext, attempt: attempt + 1 };
     logImageUpstreamRequest('generate', url, requestInit, attemptContext, imageLogOptions);
     const response = await fetchWithTimeout(url, requestInit);
+    const responseText = await response.text();
     if (imageLogOptions.enabled) {
-      const responseText = await response.clone().text();
       logImageUpstreamResponse('generate', url, response, responseText, attemptContext, {
         ...imageLogOptions,
         isError: !response.ok,
@@ -2372,7 +2556,7 @@ async function requestXaiImagineImage(apiKey, request, options = {}) {
       const usesSse = isImageEventStreamResponse(response);
       if (usesSse) notifyImageSseResponse(options);
       try {
-        return { image: await parseGptImageResponse(response), usesSse };
+        return { image: await parseGptImageResponse(response, responseText), usesSse };
       } catch (error) {
         if (usesSse && error && typeof error === 'object') {
           error.usesSse = true;
@@ -2382,7 +2566,6 @@ async function requestXaiImagineImage(apiKey, request, options = {}) {
     }
 
     const retryDelayMs = getRetryAfterDelayMs(response);
-    await response.text();
     console.warn(`[xai-imagine] 收到 429，${Math.ceil(retryDelayMs / 1000)} 秒后重试`);
     await delay(retryDelayMs);
   }
@@ -2515,8 +2698,8 @@ async function generateFlyreqGeminiImage(apiKey, request, options = {}) {
   logImageRequestUrl('google', request.model, url);
   logImageUpstreamRequest('generate', url, requestInit, logContext, imageLogOptions);
   const response = await fetchWithTimeout(url, requestInit);
+  const responseText = await response.text();
   if (imageLogOptions.enabled) {
-    const responseText = await response.clone().text();
     logImageUpstreamResponse('generate', url, response, responseText, logContext, {
       ...imageLogOptions,
       isError: !response.ok,
@@ -2524,11 +2707,8 @@ async function generateFlyreqGeminiImage(apiKey, request, options = {}) {
   }
 
   if (!response.ok) {
-    const responseText = await response.text();
     throw new Error(`${getUpstreamHttpErrorPrefix(response.status)}：${responseText}`);
   }
-
-  const responseText = await response.text();
   if (isLikelyHtmlResponse(responseText)) {
     throw new Error(`上游服务错误：${responseText}`);
   }
@@ -2604,10 +2784,10 @@ function waitForVideoPoll(intervalMs, signal) {
  * @param req 原始请求，用于限流来源识别。
  * @returns 新建任务标识。
  */
-function createVideoTask(payload, files, req) {
+function createVideoTask(payload, files, req, options = {}) {
   const limitConfig = getLimitConfig();
   if (isRejectNewTasksEnabled()) throw createHttpError(503, 'SERVER_NOT_ACCEPTING_TASKS', LIMIT_ERROR_MESSAGES.notAcceptingTasks, limitConfig.retryAfterSeconds);
-  const source = enforceRateLimit(req, payload, limitConfig);
+  const source = enforceRateLimit(req, payload, limitConfig, options);
   enforceQueueCapacity(source, limitConfig, 1);
   const taskId = randomUUID();
   const now = new Date().toISOString();
@@ -2629,10 +2809,10 @@ function createVideoTask(payload, files, req) {
  * @param req 原始请求，用于限流来源识别。
  * @returns 按批次序号排列的新建视频任务标识列表。
  */
-function createVideoTaskBatch(payload, files, req) {
+function createVideoTaskBatch(payload, files, req, options = {}) {
   const limitConfig = getLimitConfig();
   if (isRejectNewTasksEnabled()) throw createHttpError(503, 'SERVER_NOT_ACCEPTING_TASKS', LIMIT_ERROR_MESSAGES.notAcceptingTasks, limitConfig.retryAfterSeconds);
-  const source = enforceRateLimit(req, payload, limitConfig);
+  const source = enforceRateLimit(req, payload, limitConfig, options);
   enforceQueueCapacity(source, limitConfig, payload.parallelCount, payload.parallelCount);
 
   const now = new Date().toISOString();
@@ -2754,7 +2934,9 @@ async function pollUpstreamVideo(apiKey, request, upstreamTaskId, signal, trace)
  * @returns 站内视频播放地址。
  */
 async function cacheVideoResult(taskId, remoteUrl, apiKey, authenticatedOrigin, signal, trace) {
-  const resultUrl = new URL(remoteUrl);
+  const resultUrl = await assertSafeOutboundUrl(remoteUrl, {
+    allowRewrittenTarget: Boolean(authenticatedOrigin && new URL(remoteUrl).origin === authenticatedOrigin),
+  });
   const headers = getVideoDownloadHeaders(resultUrl.toString(), authenticatedOrigin, apiKey);
   const fetchInit = { headers, signal };
   const logOptions = getVideoUpstreamLogOptions();
@@ -2766,13 +2948,46 @@ async function cacheVideoResult(taskId, remoteUrl, apiKey, authenticatedOrigin, 
     logVideoUpstreamResponse('download', resultUrl, response, responseText, context, { ...logOptions, isError: true });
     throw new Error(`${getUpstreamHttpErrorPrefix(response.status)}：${getVideoUpstreamErrorDetail(parseJsonSafely(responseText), responseText, '视频下载失败')}`);
   }
+  const contentType = String(response.headers.get('content-type') || '').toLowerCase();
+  // 拦截返回 JSON/HTML/纯文本的伪结果地址，防止把错误页或状态 JSON 保存为损坏的 .mp4 文件。
+  if (contentType.includes('application/json') || contentType.includes('text/html') || contentType.includes('text/plain')) {
+    const responseText = await response.text().catch(() => '');
+    logVideoUpstreamResponse('download', resultUrl, response, responseText, context, { ...logOptions, isError: true });
+    throw new Error(`上游服务错误：${getVideoUpstreamErrorDetail(parseJsonSafely(responseText), responseText, '视频下载地址返回了非媒体内容')}`);
+  }
+  const maxVideoBytes = parseIntegerEnv(getRuntimeEnv().FLYREQ_REMOTE_VIDEO_MAX_BYTES, 500 * 1024 * 1024, {
+    min: 1024 * 1024,
+    max: 2 * 1024 * 1024 * 1024,
+  });
+  const contentLength = Number(response.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxVideoBytes) {
+    await response.body?.cancel();
+    throw new Error(`远程视频超过大小限制：最大 ${maxVideoBytes} 字节`);
+  }
   logVideoUpstreamResponse('download', resultUrl, response, undefined, context, logOptions);
-  const ext = getVideoExtension(response.headers.get('content-type'));
+  const ext = getVideoExtension(contentType);
   const filePath = path.join(VIDEO_DIR, `${taskId}.${ext}`);
   const temporaryPath = `${filePath}.part`;
   try {
     await fs.promises.rm(temporaryPath, { force: true });
-    await pipeline(Readable.fromWeb(response.body), fs.createWriteStream(temporaryPath, { flags: 'wx' }));
+    let downloadedBytes = 0;
+    const byteLimitStream = new Transform({
+      transform(chunk, _encoding, callback) {
+        downloadedBytes += chunk.length;
+        if (downloadedBytes > maxVideoBytes) {
+          callback(new Error(`远程视频超过大小限制：最大 ${maxVideoBytes} 字节`));
+          return;
+        }
+        callback(null, chunk);
+      },
+    });
+    // 将取消信号透传至 pipeline，确保取消视频任务能立即中断下载流并清理半成品文件。
+    await pipeline(
+      Readable.fromWeb(response.body),
+      byteLimitStream,
+      fs.createWriteStream(temporaryPath, { flags: 'wx' }),
+      signal ? { signal } : {},
+    );
     await fs.promises.rename(temporaryPath, filePath);
     return `/api/flyreq/videos/${taskId}`;
   } catch (error) {
@@ -3131,6 +3346,16 @@ function serializeTask(task) {
 }
 
 function deleteTask(taskId) {
+  // 删除任务前先中止可能仍在执行的上游请求并移出待调度队列，防止孤儿任务继续写盘。
+  const activeController = videoTaskAbortControllers.get(taskId);
+  if (activeController && !activeController.signal.aborted) {
+    activeController.abort(new Error('任务已过期删除'));
+  }
+  const imageQueueIdx = queue.indexOf(taskId);
+  if (imageQueueIdx !== -1) queue.splice(imageQueueIdx, 1);
+  const videoQueueIdx = videoQueue.indexOf(taskId);
+  if (videoQueueIdx !== -1) videoQueue.splice(videoQueueIdx, 1);
+
   deleteTaskImageFiles(taskId);
   deleteTaskVideoFile(taskId);
   const tx = db.transaction(() => {
@@ -3493,15 +3718,28 @@ async function handleApi(req, res, pathname) {
 
     // ===== 文本 AI 代理（流式 + 非流式，OpenAI / Google 协议） =====
     if (req.method === 'POST' && apiPathname === '/api/flyreq/proxy/text') {
-      try {
-        const body = await readJsonBody(req);
-        const { protocol, baseUrl, apiKey, model, stream, requestBody } = body;
-        if (!baseUrl || !apiKey) {
-          sendJson(res, 400, { error: 'Missing baseUrl or apiKey' });
-          return true;
-        }
+      enforceIpRateLimit(req, getLimitConfig(), 'proxy');
+      const body = await readJsonBody(req);
+      const { protocol, baseUrl, apiKey, model, stream, requestBody } = body;
+      if (!baseUrl || !apiKey) {
+        sendJson(res, 400, { error: 'Missing baseUrl or apiKey' });
+        return true;
+      }
 
-        const normalizedBaseUrl = resolveAndLogOutboundBaseUrl('文本代理', protocol, baseUrl).baseUrl;
+      const resolvedBase = resolveAndLogOutboundBaseUrl('文本代理', protocol, baseUrl);
+      await assertSafeOutboundUrl(resolvedBase.baseUrl, {
+        rejectQueryAndHash: true,
+        allowRewrittenTarget: resolvedBase.rewritten,
+      });
+
+      const streamAbortController = new AbortController();
+      const onClientClose = () => {
+        if (!streamAbortController.signal.aborted) streamAbortController.abort();
+      };
+      req.on('close', onClientClose);
+
+      try {
+        const normalizedBaseUrl = resolvedBase.baseUrl;
         let targetUrl;
         const authHeaders = { 'Content-Type': 'application/json' };
 
@@ -3542,9 +3780,10 @@ async function handleApi(req, res, pathname) {
           method: 'POST',
           headers: authHeaders,
           body: JSON.stringify(forwardedBody),
+          signal: streamAbortController.signal,
         });
 
-        if (stream && upstream.ok) {
+        if (stream && upstream.ok && upstream.body) {
           res.writeHead(upstream.status, {
             'Content-Type': 'text/event-stream',
             'Cache-Control': 'no-cache',
@@ -3552,14 +3791,19 @@ async function handleApi(req, res, pathname) {
             'X-Accel-Buffering': 'no',
           });
           const reader = upstream.body.getReader();
+          const cancelOnAbort = () => { reader.cancel().catch(() => {}); };
+          streamAbortController.signal.addEventListener('abort', cancelOnAbort, { once: true });
           try {
             while (true) {
               const { done, value } = await reader.read();
-              if (done) { res.end(); return true; }
+              if (done || res.destroyed || res.writableEnded) break;
               res.write(value);
             }
           } catch {
-            res.end();
+            // 客户端主动断开或上游流中断时静默结束响应，避免触发二次 writeHead。
+          } finally {
+            streamAbortController.signal.removeEventListener('abort', cancelOnAbort);
+            if (!res.destroyed && !res.writableEnded) res.end();
           }
           return true;
         }
@@ -3568,30 +3812,43 @@ async function handleApi(req, res, pathname) {
         try { data = await upstream.json(); } catch { /* ignore */ }
         sendJson(res, upstream.status, data || { error: `上游返回 ${upstream.status}` });
       } catch (error) {
+        if (isHttpError(error)) throw error;
+        if (streamAbortController.signal.aborted && (res.destroyed || res.writableEnded)) {
+          return true;
+        }
         if (error && error.message && /abort|timeout/i.test(error.message)) {
           sendJson(res, 504, { error: '代理请求上游超时' });
         } else {
           sendJson(res, 502, { error: normalizeError(error) });
         }
+      } finally {
+        req.off('close', onClientClose);
       }
       return true;
     }
 
     // ===== 模型检查与目录代理 =====
     if ((req.method === 'GET' || req.method === 'POST') && apiPathname === '/api/flyreq/proxy/models') {
-      try {
-        const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
-        // POST 将密钥放在请求体内，避免 API Key 出现在浏览器地址、代理日志和服务器访问日志中。
-        const body = req.method === 'POST' ? await readJsonBody(req) : {};
-        const baseUrl = req.method === 'POST' ? body.baseUrl : parsed.searchParams.get('baseUrl');
-        const apiKey = req.method === 'POST' ? body.apiKey : parsed.searchParams.get('apiKey');
-        const protocol = (req.method === 'POST' ? body.protocol : parsed.searchParams.get('protocol')) || 'openai';
-        if (!baseUrl || !apiKey) {
-          sendJson(res, 400, { error: 'Missing baseUrl or apiKey' });
-          return true;
-        }
+      enforceIpRateLimit(req, getLimitConfig(), 'proxy');
+      const parsed = new URL(req.url || '/', `http://${req.headers.host || 'localhost'}`);
+      // POST 将密钥放在请求体内，避免 API Key 出现在浏览器地址、代理日志和服务器访问日志中。
+      const body = req.method === 'POST' ? await readJsonBody(req) : {};
+      const baseUrl = req.method === 'POST' ? body.baseUrl : parsed.searchParams.get('baseUrl');
+      const apiKey = req.method === 'POST' ? body.apiKey : parsed.searchParams.get('apiKey');
+      const protocol = (req.method === 'POST' ? body.protocol : parsed.searchParams.get('protocol')) || 'openai';
+      if (!baseUrl || !apiKey) {
+        sendJson(res, 400, { error: 'Missing baseUrl or apiKey' });
+        return true;
+      }
 
-        const normalizedBaseUrl = resolveAndLogOutboundBaseUrl('模型列表', protocol, baseUrl).baseUrl;
+      const resolvedBase = resolveAndLogOutboundBaseUrl('模型列表', protocol, baseUrl);
+      await assertSafeOutboundUrl(resolvedBase.baseUrl, {
+        rejectQueryAndHash: true,
+        allowRewrittenTarget: resolvedBase.rewritten,
+      });
+
+      try {
+        const normalizedBaseUrl = resolvedBase.baseUrl;
         const isGoogle = protocol === 'google';
         const modelsUrl = `${stripProtocolVersionSuffix(protocol, normalizedBaseUrl)}${isGoogle ? '/v1beta/models' : '/v1/models'}`;
         // Google 原生目录使用 x-goog-api-key；其余兼容协议统一使用 Bearer 认证。
@@ -3604,6 +3861,7 @@ async function handleApi(req, res, pathname) {
         try { data = await response.json(); } catch { /* ignore */ }
         sendJson(res, response.status, data);
       } catch (error) {
+        if (isHttpError(error)) throw error;
         sendJson(res, 502, { error: normalizeError(error) });
       }
       return true;
@@ -3611,16 +3869,22 @@ async function handleApi(req, res, pathname) {
 
     // 批量创建端点：请求体包含公共参数和 parallelCount，响应按图片序号返回独立 taskIds。
     if (req.method === 'POST' && apiPathname === '/api/flyreq/video-tasks') {
+      // 在缓冲可能高达数百 MB 的 multipart 视频附件之前先校验停单开关与 IP 限流，防止未限流上传引发 OOM。
+      const limitConfig = getLimitConfig();
+      if (isRejectNewTasksEnabled()) {
+        throw createHttpError(503, 'SERVER_NOT_ACCEPTING_TASKS', LIMIT_ERROR_MESSAGES.notAcceptingTasks, limitConfig.retryAfterSeconds);
+      }
+      const precheckedIp = enforceIpRateLimit(req, limitConfig);
       const { fields, files } = await readVideoMultipartBody(req);
       const payload = await normalizeVideoTaskPayload(fields, files);
       if (payload.parallelCount > 1) {
-        const taskIds = createVideoTaskBatch(payload, files, req);
+        const taskIds = createVideoTaskBatch(payload, files, req, { precheckedIp });
         const selectTask = db.prepare('SELECT * FROM tasks WHERE id = ? AND mode = ?');
         const tasks = taskIds.map(taskId => serializeTask(selectTask.get(taskId, 'video-generation')));
         sendJson(res, 202, { taskIds, tasks });
         return true;
       }
-      const taskId = createVideoTask(payload, files, req);
+      const taskId = createVideoTask(payload, files, req, { precheckedIp });
       const task = serializeTask(db.prepare('SELECT * FROM tasks WHERE id = ? AND mode = ?').get(taskId, 'video-generation'));
       sendJson(res, 202, { ...task, taskId });
       return true;
@@ -3636,8 +3900,15 @@ async function handleApi(req, res, pathname) {
         return true;
       }
       if (req.method === 'POST' && action === 'ack') {
-        const existing = db.prepare('SELECT id FROM tasks WHERE id = ? AND mode = ?').get(taskId, 'video-generation');
-        if (existing) db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ?').run(new Date(Date.now() + 120000).toISOString(), taskId);
+        // 仅允许对终态任务设置 ack 宽限过期时间，防止运行中或排队中的任务被提前清理。
+        db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ? AND mode = ? AND status IN (?, ?, ?)').run(
+          new Date(Date.now() + 120000).toISOString(),
+          taskId,
+          'video-generation',
+          TASK_STATUS.COMPLETED,
+          TASK_STATUS.FAILED,
+          TASK_STATUS.CANCELLED,
+        );
         sendJson(res, 200, { ok: true });
         return true;
       }
@@ -3685,12 +3956,14 @@ async function handleApi(req, res, pathname) {
 
     if (req.method === 'POST' && action === 'ack') {
       const ACK_GRACE_MS = 120 * 1000;
-      const existing = db.prepare('SELECT id FROM tasks WHERE id = ?').get(taskId);
-      if (existing) {
-        db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ?').run(
-          new Date(Date.now() + ACK_GRACE_MS).toISOString(), taskId
-        );
-      }
+      // 仅允许对终态任务设置 ack 宽限过期时间，避免活跃任务在执行中被误删并泄漏磁盘文件。
+      db.prepare('UPDATE tasks SET expires_at = ? WHERE id = ? AND status IN (?, ?, ?)').run(
+        new Date(Date.now() + ACK_GRACE_MS).toISOString(),
+        taskId,
+        TASK_STATUS.COMPLETED,
+        TASK_STATUS.FAILED,
+        TASK_STATUS.CANCELLED,
+      );
       sendJson(res, 200, { ok: true });
       return true;
     }
@@ -3737,18 +4010,33 @@ function handleServerListenError(error) {
 const startServer = () => {
   const wss = setupWebSocketServer();
   const httpServer = http.createServer(async (req, res) => {
-    const parsedUrl = new URL(req.url || '/', `http://${req.headers.host || `${HOSTNAME}:${PORT}`}`);
-    if (parsedUrl.pathname?.startsWith('/api/flyreq/')) {
-      const handled = await handleApi(req, res, parsedUrl.pathname);
-      if (handled || res.headersSent || res.writableEnded) return;
+    try {
+      let parsedUrl;
+      try {
+        parsedUrl = new URL(req.url || '/', `http://${req.headers.host || `${HOSTNAME}:${PORT}`}`);
+      } catch {
+        sendJson(res, 400, { error: 'Invalid Request URL or Host header' });
+        return;
+      }
+      if (parsedUrl.pathname?.startsWith('/api/flyreq/')) {
+        const handled = await handleApi(req, res, parsedUrl.pathname);
+        if (handled || res.headersSent || res.writableEnded) return;
+      }
+      if (!IS_DEV) {
+        if (serveStatic(req, res, parsedUrl.pathname || '/')) return;
+        res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
+        res.end('Not Found');
+        return;
+      }
+      return await handle(req, res);
+    } catch (error) {
+      console.error('[server] HTTP 请求处理异常:', error?.message || error);
+      if (!res.headersSent && !res.destroyed && !res.writableEnded) {
+        sendJson(res, 500, { error: 'Internal Server Error' });
+      } else if (!res.destroyed && !res.writableEnded) {
+        res.end();
+      }
     }
-    if (!IS_DEV) {
-      if (serveStatic(req, res, parsedUrl.pathname || '/')) return;
-      res.writeHead(404, { 'Content-Type': 'text/plain; charset=utf-8' });
-      res.end('Not Found');
-      return;
-    }
-    return handle(req, res);
   });
 
   const nextUpgradeHandler = IS_DEV && typeof app.getUpgradeHandler === 'function'
