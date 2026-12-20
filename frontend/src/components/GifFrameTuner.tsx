@@ -176,6 +176,8 @@ export function GifFrameTuner({ cells, cellWidth, cellHeight, onGenerate, onClos
     const step = coarseStep(cellWidth);
     const onKey = (e: KeyboardEvent) => {
       if (e.key === 'Escape') { requestClose(); return; }
+      // 在输入框内编辑数值时放行方向键，避免移动光标时误触发帧位微调。
+      if (e.target instanceof HTMLInputElement || e.target instanceof HTMLTextAreaElement) return;
       const isArrow = e.key === 'ArrowUp' || e.key === 'ArrowDown' || e.key === 'ArrowLeft' || e.key === 'ArrowRight';
       if (!isArrow) return;
       e.preventDefault();
@@ -626,21 +628,21 @@ export function GifFrameTuner({ cells, cellWidth, cellHeight, onGenerate, onClos
             <div className="flex items-center gap-1">
               <NudgeButton onClick={() => updateActive({ rotation: clampRotation(activeTransform.rotation - 1) })} title="逆时针旋转1°（Alt+←）"><RotateCcw className="h-3.5 w-3.5" /></NudgeButton>
               <input
+                key={`rotation-${activeIndex}-${activeTransform.rotation.toFixed(2)}`}
                 type="text"
                 inputMode="decimal"
-                value={activeTransform.rotation.toFixed(2)}
-                onChange={e => {
-                  const v = parseFloat(e.target.value);
-                  if (!isNaN(v)) updateActive({ rotation: clampRotation(v) });
-                }}
+                defaultValue={activeTransform.rotation.toFixed(2)}
                 onBlur={e => {
                   const v = parseFloat(e.target.value);
                   if (!isNaN(v)) updateActive({ rotation: clampRotation(v) });
-                  else updateActive({ rotation: 0 });
+                  else {
+                    updateActive({ rotation: 0 });
+                    e.target.value = '0.00';
+                  }
                 }}
                 onKeyDown={e => { if (e.key === 'Enter') (e.target as HTMLInputElement).blur(); }}
                 className="h-6 w-14 rounded-md border border-border bg-background px-1.5 text-center text-xs tabular-nums text-foreground outline-none focus-visible:ring-1 focus-visible:ring-primary"
-                title="旋转角度（精确到0.01°，可手动输入）"
+                title="旋转角度（精确到0.01°，支持负数输入，回车或失焦生效）"
               />
               <span className="text-[10px] text-muted-foreground">°</span>
               <NudgeButton onClick={() => updateActive({ rotation: clampRotation(activeTransform.rotation + 1) })} title="顺时针旋转1°（Alt+→）"><RotateCw className="h-3.5 w-3.5" /></NudgeButton>

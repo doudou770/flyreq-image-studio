@@ -39,6 +39,7 @@ describe('部署级首次图片模型配置', () => {
 
   it('不覆盖用户已经保存的图片模型配置', () => {
     saveRegistry({
+      schemaVersion: 2,
       imageModels: [{
         id: 'user-image',
         protocol: 'openai',
@@ -53,10 +54,12 @@ describe('部署级首次图片模型配置', () => {
         supportsTemperature: false,
         streamImages: false,
       }],
+      videoModels: [],
       textModels: [],
       defaults: {
         textToImage: 'user-image',
         imageToImage: 'user-image',
+        videoGeneration: '',
         reversePrompt: '',
         agent: '',
         promptOptimize: '',

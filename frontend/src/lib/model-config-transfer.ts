@@ -53,11 +53,23 @@ function validateCompactConfig(value: unknown): CompactModelConfig {
   if (defaultKeys.some(key => typeof defaults[key] !== 'string')) {
     throw new Error('配置文本中的默认模型字段无效');
   }
+  const validImageProtocols = new Set(['openai', 'google']);
+  const validVideoProtocols = new Set(['new-api', 'openai', 'xai']);
+  const validTextProtocols = new Set(['openai', 'google']);
   for (const [kind, models] of [['图片', value.i], ['视频', value.v], ['文本', value.t]] as const) {
     const ids = new Set<string>();
     for (const model of models) {
       if (!isRecord(model) || typeof model.id !== 'string' || !model.id.trim() || ids.has(model.id)) {
         throw new Error(`${kind}模型列表包含无效或重复的内部 ID`);
+      }
+      if (kind === '图片' && typeof model.protocol === 'string' && !validImageProtocols.has(model.protocol)) {
+        throw new Error('图片模型列表包含不受支持的协议类型');
+      }
+      if (kind === '视频' && typeof model.protocol === 'string' && !validVideoProtocols.has(model.protocol)) {
+        throw new Error('视频模型列表包含不受支持的协议类型');
+      }
+      if (kind === '文本' && typeof model.protocol === 'string' && !validTextProtocols.has(model.protocol)) {
+        throw new Error('文本模型列表包含不受支持的协议类型');
       }
       ids.add(model.id);
     }

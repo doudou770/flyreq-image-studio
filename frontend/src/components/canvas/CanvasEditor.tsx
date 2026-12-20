@@ -1167,6 +1167,8 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
   useEffect(() => {
     const handler = (event: KeyboardEvent) => {
       const editing = event.target instanceof HTMLInputElement || event.target instanceof HTMLTextAreaElement || (event.target instanceof HTMLElement && event.target.isContentEditable);
+      // 在文本输入框或可编辑区域内保留浏览器原生撤销/重做与编辑快捷键，避免误回退整个画布。
+      if (editing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "z") {
         event.preventDefault();
         if (event.shiftKey) redo();
@@ -1178,7 +1180,6 @@ export function CanvasEditor({ projectId, onBack, onRequireApiKey, showToast, sh
         redo();
         return;
       }
-      if (editing) return;
       if ((event.metaKey || event.ctrlKey) && event.key.toLowerCase() === "c") {
         clipboard.current = nodes.filter((node) => selectedIds.includes(node.id)).map((node) => ({ ...node, metadata: { ...node.metadata } }));
         return;

@@ -93,7 +93,8 @@ type ImageModelKeyGuide = typeof IMAGE_MODEL_KEY_GUIDE;
  * @returns 当前部署为该协议配置的基础地址与预设模型 ID。
  */
 function getVideoProtocolTemplate(protocol: VideoProtocol): { baseUrl: string; presetModelId: string } {
-  return getVideoProtocolConfig().protocols[protocol].settings;
+  const protocols = getVideoProtocolConfig().protocols;
+  return protocols[protocol]?.settings ?? protocols.openai.settings;
 }
 
 /**
@@ -1188,7 +1189,7 @@ export function SettingsModal({ isOpen, onClose, onApiKeyChange, externalModelCo
   const selectedImageOutputSizes: ImageModelConfig['maxOutputSize'][] = selectedImageModel
     ? getImageModelOutputSizes({
         ...selectedImageModel,
-        maxOutputSize: BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset].maxOutputSize,
+        maxOutputSize: (BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset] ?? BUILTIN_IMAGE_PRESETS['gpt-image-2']).maxOutputSize,
       })
     : ['1K'];
 
@@ -1324,7 +1325,7 @@ export function SettingsModal({ isOpen, onClose, onApiKeyChange, externalModelCo
                         catalogId={selectedImageModel.id}
                         modelId={selectedImageModel.modelId}
                         modelIdLabel={t('settings.modelId')}
-                        modelIdPlaceholder={BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset].modelId}
+                        modelIdPlaceholder={(BUILTIN_IMAGE_PRESETS[selectedImageModel.builtinPreset] ?? BUILTIN_IMAGE_PRESETS['gpt-image-2']).modelId}
                         modelIdHint={t('settings.modelIdPresetHint')}
                         fetchLabel={t('settings.fetchModels')}
                         fetchingLabel={t('settings.fetchingModels')}
