@@ -12,13 +12,13 @@
     "better-sqlite3": "^12.5.0",
     "busboy": "^1.6.0",
     "sharp": "^0.34.5",
-    "undici": "^8.2.0",
+    "undici": "^8.14.1",
     "ws": "^8.20.0"
   },
   "devDependencies": {
     "@eslint/js": "^10.0.1",
     "eslint": "^10.5.0",
     "globals": "^17.6.0",
-    "next": "^16.2.4"
+    "next": "^16.4.5"
   }
 }
